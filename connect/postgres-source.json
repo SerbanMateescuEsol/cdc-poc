@@ -1,0 +1,22 @@
+{
+  "name": "crm-customers-source",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "tasks.max": "1",
+    "database.hostname": "postgres",
+    "database.port": "5432",
+    "database.user": "crm",
+    "database.password": "crm",
+    "database.dbname": "crm",
+    "topic.prefix": "landing",
+    "table.include.list": "crm.customers",
+    "plugin.name": "pgoutput",
+    "publication.name": "poc_crm",
+    "slot.name": "poc_crm_slot",
+    "tombstones.on.delete": "false",
+    "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "key.converter.schemas.enable": "false",
+    "value.converter.schemas.enable": "false"
+  }
+}
