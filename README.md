@@ -2,8 +2,6 @@
 
 Postgres changes are captured with **Kafka Connect + Debezium**, mapped to a canonical `CustomerChanged` event by a small Python service, published to Kafka, and projected into **Redis**.
 
-Very loosely based on [Kafka Connect: Understanding Workers and Converters](https://medium.com/@erickzanetti/kafka-connect-understanding-workers-and-converters-538abced86c8) (Connect workers/converters + Docker idea; this PoC uses Postgres as CDC source, a canonical transform hop, and Redis instead of a JDBC sink).
-
 See [context.md](context.md) for architecture decisions.
 
 ## Postgres (CDC source)
