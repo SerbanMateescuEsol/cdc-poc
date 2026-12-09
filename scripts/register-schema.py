@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Register Avro schema with Schema Registry (CI-style; not done by the transform)."""
+"""Register Avro schema with Schema Registry (CI-style; not done by beam-transform)."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-# PoC v1: Postgres CDC → Kafka Connect (Debezium) → transform (CE+Avro) → Redis
+# PoC v1: Postgres CDC → Kafka Connect (Debezium) → Beam (CE+Avro) → Redis
 
 services:
   zookeeper:
@@ -93,7 +93,7 @@ services:
       retries: 18
       start_period: 40s
 
-  # CI-style schema publish (not done by the transform).
+  # CI-style schema publish (not done by beam-transform).
   schema-init:
     image: python:3.12-slim
     environment:
@@ -120,10 +120,10 @@ services:
       timeout: 3s
       retries: 10
 
-  transform:
+  # Python Beam (DirectRunner): landing → CE+Avro canonical + Redis.
+  beam-transform:
     build:
-      context: .
-      dockerfile: transform/Dockerfile
+      context: ./beam-transform
     environment:
       KAFKA_BOOTSTRAP: kafka:9092
       SCHEMA_REGISTRY_URL: http://schema-registry:8081
@@ -142,3 +142,4 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
+
