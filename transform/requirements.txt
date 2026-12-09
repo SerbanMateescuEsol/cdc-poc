@@ -1,2 +1,2 @@
-confluent-kafka==2.6.1
+confluent-kafka[avro,schemaregistry]==2.6.1
 redis==5.2.1

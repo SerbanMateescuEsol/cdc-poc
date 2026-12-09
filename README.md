@@ -1,12 +1,12 @@
-# PoC v1 — Customer CDC → canonical → Redis
+# PoC v1 — Customer CDC → canonical (CloudEvents + Avro) → Redis
 
-Postgres changes are captured with **Kafka Connect + Debezium**, mapped to a canonical `CustomerChanged` event by a small Python service, published to Kafka, and projected into **Redis**.
+Postgres changes are captured with **Kafka Connect + Debezium**, mapped to a canonical **CloudEvents 1.0** envelope with an **Avro** payload (Confluent Schema Registry), published to Kafka, and projected into **Redis**.
 
 See [context.md](context.md) for architecture decisions.
 
 ## Postgres (CDC source)
 
-Uses the official **`postgres:16`** image (not Debezium’s Postgres image). Logical decoding is enabled explicitly — same idea as the tutorial’s MySQL `my.cnf`, but for Postgres WAL:
+Uses the official **`postgres:16`** image (not Debezium’s Postgres image). Logical decoding is enabled explicitly — same idea as enabling a source DB change log in CDC demos:
 
 | Setting | Where |
 |---|---|
@@ -22,11 +22,40 @@ docker compose exec postgres psql -U crm -d crm -c "SHOW wal_level;"
 # → logical
 ```
 
-If you previously ran the Debezium Postgres image, recreate volumes so the new config applies:
+If you change Postgres image/config after a previous run, recreate volumes:
 
 ```bash
 docker compose down -v && docker compose up -d --build
 ```
+
+## Schema registry + Avro
+
+| Piece | Detail |
+|---|---|
+| Registry | Confluent Schema Registry on port **8081** |
+| Compatibility | `BACKWARD` (registry default in Compose) |
+| Schema file | [`schemas/CustomerChanged.avsc`](schemas/CustomerChanged.avsc) |
+| Subject | `canonical.customer.changed-value` (TopicNameStrategy) |
+| Registration | **Separate** from transform: Compose `schema-init` (or `./scripts/register-schema.sh`) |
+| Transform | Loads writer schema from SR (`auto.register.schemas=false`); no `.avsc` in the image |
+| Canonical Kafka value | Confluent Avro wire format (not JSON) |
+| Canonical Kafka headers | CloudEvents 1.0 binary mode (`ce_*`) |
+
+Schema registration (mirrors a CI “publish contract” step):
+
+```bash
+# automatic on compose up via schema-init, or manually:
+./scripts/register-schema.sh
+```
+
+List subjects:
+
+```bash
+curl -s http://localhost:8081/subjects
+curl -s http://localhost:8081/subjects/canonical.customer.changed-value/versions/latest | jq
+```
+
+**Future development:** swap Confluent Schema Registry for **Apicurio Registry** (ideally Confluent-compatible API) without changing the canonical Avro contract.
 
 ## Quick start
 
@@ -34,6 +63,8 @@ docker compose down -v && docker compose up -d --build
 cd PoC_v1
 docker compose up -d --build
 ./scripts/register-connector.sh
+# schema-init already registered CustomerChanged; optional re-run:
+# ./scripts/register-schema.sh
 ```
 
 Wait until `crm-customers-source` is `RUNNING`:
@@ -44,6 +75,14 @@ curl -s http://localhost:8083/connectors/crm-customers-source/status | jq
 
 ## Verify
 
+Automated (connector RUNNING, schema registered, stack up):
+
+```bash
+./scripts/verify-integration.sh
+```
+
+Manual steps below match what that script exercises.
+
 **1. Seed change in Postgres**
 
 ```bash
@@ -52,7 +91,7 @@ docker compose exec postgres psql -U crm -d crm -c \
    VALUES ('grace@example.com', 'Grace', 'Hopper');"
 ```
 
-**2. Landing topic (raw CDC)**
+**2. Landing topic (raw CDC JSON)**
 
 ```bash
 docker compose exec kafka /kafka/bin/kafka-console-consumer.sh \
@@ -61,16 +100,21 @@ docker compose exec kafka /kafka/bin/kafka-console-consumer.sh \
   --from-beginning --max-messages 1
 ```
 
-**3. Canonical topic**
+**3. Canonical topic (Avro — looks binary in a plain console consumer)**
+
+Use the full name **`canonical.customer.changed`** (not `canonical.customer` — that typo auto-creates an empty topic and often shows `LEADER_NOT_AVAILABLE` briefly).
 
 ```bash
 docker compose exec kafka /kafka/bin/kafka-console-consumer.sh \
   --bootstrap-server kafka:9092 \
   --topic canonical.customer.changed \
-  --from-beginning --max-messages 3
+  --property print.headers=true \
+  --from-beginning --timeout-ms 10000
 ```
 
-**4. Redis**
+You should see `ce_specversion`, `ce_id`, `ce_type`, … headers; the value will not be readable JSON.
+
+**4. Redis (JSON projection)**
 
 ```bash
 docker compose exec redis redis-cli KEYS 'customer:*'
@@ -94,11 +138,13 @@ After delete, the Redis key should be gone.
 
 | Service | Port | Role |
 |---|---|---|
-| postgres | 5432 | Official `postgres:16` with logical decoding (`cdc.conf` / compose `-c`) |
+| postgres | 5432 | Official `postgres:16` with logical decoding |
 | kafka | 9092 | Event bus |
 | connect | 8083 | Debezium Postgres source |
-| redis | 6379 | Canonical customer cache |
-| transform | — | Landing → canonical + Redis |
+| schema-registry | 8081 | Confluent Schema Registry (Avro) |
+| schema-init | — | One-shot: register `CustomerChanged.avsc` then exit |
+| redis | 6379 | Canonical customer cache (JSON) |
+| transform | — | Landing → CE+Avro canonical + Redis |
 
 ## Tear down
 

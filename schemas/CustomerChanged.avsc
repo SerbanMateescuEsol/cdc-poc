@@ -1,0 +1,35 @@
+{
+  "type": "record",
+  "name": "CustomerChanged",
+  "namespace": "example.canonical.customer",
+  "doc": "Canonical customer change payload (Avro). CloudEvents envelope is carried in Kafka headers (binary mode).",
+  "fields": [
+    {
+      "name": "op",
+      "type": {
+        "type": "enum",
+        "name": "ChangeOp",
+        "symbols": ["c", "u", "d", "r"]
+      },
+      "doc": "Debezium-style change op: create, update, delete, read(snapshot)"
+    },
+    {
+      "name": "customer",
+      "type": [
+        "null",
+        {
+          "type": "record",
+          "name": "Customer",
+          "fields": [
+            { "name": "source_customer_id", "type": "string" },
+            { "name": "email", "type": ["null", "string"], "default": null },
+            { "name": "first_name", "type": ["null", "string"], "default": null },
+            { "name": "last_name", "type": ["null", "string"], "default": null },
+            { "name": "updated_at", "type": ["null", "string"], "default": null }
+          ]
+        }
+      ],
+      "default": null
+    }
+  ]
+}

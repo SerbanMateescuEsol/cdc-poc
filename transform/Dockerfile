@@ -1,8 +1,8 @@
 FROM python:3.12-slim
 
 WORKDIR /app
-COPY requirements.txt .
+COPY transform/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY transform.py .
+COPY transform/transform.py .
 
 CMD ["python", "-u", "transform.py"]

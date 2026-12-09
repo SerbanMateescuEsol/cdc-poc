@@ -1,6 +1,6 @@
 # PoC v1 — context
 
-Local proof of Customer CDC with a canonical hop: Postgres → Kafka Connect (Debezium) → Kafka → transform → Redis (serving-style sink for now).
+Local proof of Customer CDC with a canonical hop: Postgres → Kafka Connect (Debezium) → transform → CloudEvents + Avro on Kafka → Redis (serving-style sink for now).
 
 ## Decisions
 
@@ -8,8 +8,10 @@ Local proof of Customer CDC with a canonical hop: Postgres → Kafka Connect (De
 |---|---|
 | Runtime | Local Docker Compose |
 | CDC | **Kafka Connect + Debezium Postgres** source connector (JsonConverter) |
+| Canonical | **CloudEvents 1.0** (binary mode headers) + **Avro** payload |
+| Schema registry | **Confluent Schema Registry** (compatibility **BACKWARD**) |
 | Scope | Customer CDC → canonical `CustomerChanged` → Redis |
-| Sink | **Redis** for now (key/value cache of canonical customer). Warehouse sink deferred |
+| Sink | **Redis** for now (JSON projection). Warehouse sink deferred |
 | Transform | Small Python service (landing → canonical topic + Redis write) |
 | Platform | Local only in v1 (no managed cloud services) |
 
@@ -21,54 +23,68 @@ flowchart LR
   KC["Kafka Connect + Debezium"]
   KRaw["Kafka landing.crm.customers"]
   XF["Transform service"]
+  SR["Schema Registry"]
   KCan["Kafka canonical.customer.changed"]
   REDIS["Redis customer:id"]
 
-  PG --> KC --> KRaw --> XF --> KCan
+  PG --> KC --> KRaw --> XF
+  XF --> SR
+  XF --> KCan
   XF --> REDIS
 ```
 
 | Piece | Choice | Role |
 |---|---|---|
 | Source | Official `postgres:16` + `wal_level=logical` (see `postgres/cdc.conf`) | Sample `crm.customers` |
-| CDC | Kafka Connect worker + Debezium Postgres connector | WAL → landing topic |
+| CDC | Kafka Connect worker + Debezium Postgres connector | WAL → landing topic (JSON) |
 | Bus | Kafka (Debezium Compose stack) | Landing + canonical topics |
-| Converters | JsonConverter | Bootstrap without schema registry |
-| Transform | Python consumer/producer | Debezium envelope → canonical; project to Redis |
-| Sink | Redis | `customer:{source_customer_id}` → JSON |
+| Registry | Confluent Schema Registry | Avro schemas; subject `canonical.customer.changed-value` |
+| Schema publish | Compose `schema-init` / `scripts/register-schema.py` | CI-style registration (not the transform) |
+| Schema | [`schemas/CustomerChanged.avsc`](schemas/CustomerChanged.avsc) | Avro business payload (`op` + `customer`) |
+| Transform | Python + `AvroSerializer` (schema fetched from SR; `auto.register.schemas=false`) | Map CDC → CE headers + Avro value; project to Redis |
+| Sink | Redis | `customer:{source_customer_id}` → JSON (not Avro) |
 | Zones | Topic naming | `landing.*` then `canonical.*` |
 
 ## Where canonical mapping happens
 
 **To canonical** happens **only** in the transform service:
 
-1. Debezium/Connect writes source-shaped CDC to `landing.crm.customers`.
-2. Transform maps to canonical `CustomerChanged`, publishes `canonical.customer.changed`, and upserts/deletes in Redis.
-3. Connect SMTs are limited to light plumbing if needed — not the shared canonical model.
+1. Debezium/Connect writes source-shaped CDC JSON to `landing.crm.customers`.
+2. `schema-init` (or `register-schema.sh`) publishes `CustomerChanged.avsc` to Schema Registry.
+3. Transform builds CloudEvents context + Avro payload using the **already registered** schema, publishes `canonical.customer.changed` (CE headers + Confluent Avro wire format).
+4. Same process projects a JSON document to Redis (PoC shortcut; a future sink should consume the canonical topic instead).
+5. Connect SMTs are limited to light plumbing if needed — not the shared canonical model.
+
+## Canonical record shape
+
+- **Kafka headers:** CloudEvents 1.0 (`specversion`, `id`, `source`, `type`, `time`, `subject`, `datacontenttype`, `dataschema`) plus extensions `correlationid`, `dataclassification`.
+- **Kafka value:** Avro `CustomerChanged` (`op`, `customer`) with Confluent framing (`magic byte + schema id + bytes`).
+- **`op`:** Debezium-style `c` / `u` / `d` / `r` carried in the Avro payload for sink/ELT branching.
 
 ## Non-goals (v1)
 
 - Analytical warehouse / lakehouse landing
 - Managed cloud data platform services
 - Extra domain event flows beyond Customer CDC
-- Schema registry / full CloudEvents (follow-up)
+- Decoupled Redis/warehouse consumers of the canonical topic (transform still projects to Redis)
 
 ## Topic & Redis conventions
 
 | Channel | Content |
 |---|---|
-| `landing.crm.customers` | Raw Debezium CDC |
-| `canonical.customer.changed` | Canonical JSON events |
-| Redis `customer:{id}` | Latest canonical customer document (deleted on `op=d`) |
+| `landing.crm.customers` | Raw Debezium CDC (JSON) |
+| `canonical.customer.changed` | CloudEvents headers + Avro value |
+| Redis `customer:{id}` | Latest JSON projection (deleted on `op=d`) |
 
 ## Success criteria
 
 1. Insert/update/delete on `crm.customers` appears on the landing topic.
-2. Matching event on `canonical.customer.changed`.
-3. Redis key reflects the latest customer state (absent after delete).
+2. Canonical topic carries Avro (not plain JSON); CE headers present on the record.
+3. Schema appears in Schema Registry under `canonical.customer.changed-value`.
+4. Redis key reflects the latest customer state (absent after delete).
 
-## Open follow-ups
+## Future development
 
-- Replace Redis projector with a warehouse sink (e.g. BigQuery Connect sink)
-- Schema registry + Avro + CloudEvents
-- Stream processor (e.g. Apache Beam) instead of the Python transform
+- **Apicurio Registry** as an alternative to Confluent Schema Registry (prefer Confluent-compatible API to limit client changes).
+- Decouple sinks: consume `canonical.customer.changed` with Kafka Connect / a dedicated consumer (e.g. warehouse append); stop applying Redis inside the transform.
+- Stream processor (e.g. Apache Beam) instead of the Python transform.

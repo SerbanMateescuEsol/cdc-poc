@@ -1,4 +1,4 @@
-# PoC v1: Postgres CDC → Kafka Connect (Debezium) → transform → Redis
+# PoC v1: Postgres CDC → Kafka Connect (Debezium) → transform (CE+Avro) → Redis
 
 services:
   zookeeper:
@@ -71,6 +71,45 @@ services:
       retries: 18
       start_period: 40s
 
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.6.1
+    ports:
+      - "8081:8081"
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka:9092
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+      SCHEMA_REGISTRY_SCHEMA_COMPATIBILITY_LEVEL: BACKWARD
+    depends_on:
+      - kafka
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -sf http://localhost:8081/subjects || exit 1",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 40s
+
+  # CI-style schema publish (not done by the transform).
+  schema-init:
+    image: python:3.12-slim
+    environment:
+      SCHEMA_REGISTRY_URL: http://schema-registry:8081
+      SCHEMA_FILE: /schemas/CustomerChanged.avsc
+      SCHEMA_SUBJECT: canonical.customer.changed-value
+      SCHEMA_COMPATIBILITY: BACKWARD
+    volumes:
+      - ./schemas:/schemas:ro
+      - ./scripts/register-schema.py:/register-schema.py:ro
+    command: ["python", "/register-schema.py"]
+    depends_on:
+      schema-registry:
+        condition: service_healthy
+    restart: "no"
+
   redis:
     image: redis:7-alpine
     ports:
@@ -82,16 +121,24 @@ services:
       retries: 10
 
   transform:
-    build: ./transform
+    build:
+      context: .
+      dockerfile: transform/Dockerfile
     environment:
       KAFKA_BOOTSTRAP: kafka:9092
+      SCHEMA_REGISTRY_URL: http://schema-registry:8081
       LANDING_TOPIC: landing.crm.customers
       CANONICAL_TOPIC: canonical.customer.changed
       REDIS_HOST: redis
       REDIS_PORT: "6379"
       GROUP_ID: poc-v1-to-canonical
+      CE_SOURCE: urn:example:crm:postgres
+      CE_TYPE: example.customer.changed.v1
+      CE_DATACLASSIFICATION: confidential
     depends_on:
       connect:
         condition: service_healthy
+      schema-init:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
