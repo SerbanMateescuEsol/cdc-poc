@@ -1,6 +1,6 @@
 # PoC v1 — Customer CDC → canonical (CloudEvents + Avro) → Redis
 
-Postgres changes are captured with **Kafka Connect + Debezium**, mapped to a canonical **CloudEvents 1.0** envelope with an **Avro** payload (Confluent Schema Registry), published to Kafka, and projected into **Redis**.
+Postgres changes are captured with **Kafka Connect + Debezium**, mapped to a canonical **CloudEvents 1.0** envelope with an **Avro** payload (Confluent Schema Registry) by **Apache Beam** (Python, DirectRunner), published to Kafka, and projected into **Redis**.
 
 See [context.md](context.md) for architecture decisions.
 
@@ -36,8 +36,8 @@ docker compose down -v && docker compose up -d --build
 | Compatibility | `BACKWARD` (registry default in Compose) |
 | Schema file | [`schemas/CustomerChanged.avsc`](schemas/CustomerChanged.avsc) |
 | Subject | `canonical.customer.changed-value` (TopicNameStrategy) |
-| Registration | **Separate** from transform: Compose `schema-init` (or `./scripts/register-schema.sh`) |
-| Transform | Loads writer schema from SR (`auto.register.schemas=false`); no `.avsc` in the image |
+| Registration | **Separate** from Beam: Compose `schema-init` (or `./scripts/register-schema.sh`) |
+| Beam transform | Loads writer schema from SR (`auto.register.schemas=false`); no `.avsc` in the image |
 | Canonical Kafka value | Confluent Avro wire format (not JSON) |
 | Canonical Kafka headers | CloudEvents 1.0 binary mode (`ce_*`) |
 
@@ -144,7 +144,7 @@ After delete, the Redis key should be gone.
 | schema-registry | 8081 | Confluent Schema Registry (Avro) |
 | schema-init | — | One-shot: register `CustomerChanged.avsc` then exit |
 | redis | 6379 | Canonical customer cache (JSON) |
-| transform | — | Landing → CE+Avro canonical + Redis |
+| beam-transform | — | Python Beam DirectRunner: landing → CE+Avro + Redis |
 
 ## Tear down
 
