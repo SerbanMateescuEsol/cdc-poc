@@ -1,0 +1,2 @@
+pyspark==3.5.3
+confluent-kafka[avro,schemaregistry]==2.6.1

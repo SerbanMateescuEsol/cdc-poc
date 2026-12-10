@@ -1,6 +1,9 @@
-# PoC v1 — Customer CDC → canonical (CloudEvents + Avro) → Redis
+# PoC v1 — Customer CDC → canonical (CloudEvents + Avro) → Redis + Iceberg
 
-Postgres changes are captured with **Kafka Connect + Debezium**, mapped to a canonical **CloudEvents 1.0** envelope with an **Avro** payload (Confluent Schema Registry) by **Apache Beam** (Python, DirectRunner), published to Kafka, and projected into **Redis**.
+Postgres changes are captured with **Kafka Connect + Debezium**, mapped to a canonical **CloudEvents 1.0** envelope with an **Avro** payload (Confluent Schema Registry) by **Apache Beam** (Python, DirectRunner), published to Kafka, then projected to:
+
+- **Redis** — serving-style JSON cache (from Beam)
+- **Iceberg** — upserted current-state `lake.crm.customer` on MinIO (decoupled Spark MERGE sink)
 
 See [context.md](context.md) for architecture decisions.
 
@@ -56,6 +59,23 @@ curl -s http://localhost:8081/subjects/canonical.customer.changed-value/versions
 ```
 
 **Future development:** swap Confluent Schema Registry for **Apicurio Registry** (ideally Confluent-compatible API) without changing the canonical Avro contract.
+
+## Iceberg (current-state Customer)
+
+| Piece | Detail |
+|---|---|
+| Object store | **Silo** (MinIO-compatible S3 API, `s3://warehouse/…`) — local GCS stand-in |
+| Catalog | **Lakekeeper** Iceberg REST (`http://localhost:8181/catalog`) |
+| Table | `lake.crm.customer` (Iceberg v2, identity `source_customer_id`) |
+| Writer | `spark-iceberg-sink`: Kafka Avro → Spark `MERGE INTO` (upsert / delete) |
+| Query | **Trino** on port **8080** |
+
+Semantics: `op` in `c`/`u`/`r` upserts the row; `op=d` deletes it. Warehouse files land under MinIO; Beam does **not** write Iceberg.
+
+```bash
+docker compose exec trino trino --execute \
+  "SELECT source_customer_id, email, last_name, op FROM iceberg.crm.customer"
+```
 
 ## Quick start
 
@@ -122,6 +142,13 @@ docker compose exec redis redis-cli GET customer:$(docker compose exec -T postgr
   psql -U crm -d crm -Atc "SELECT id FROM crm.customers WHERE email='grace@example.com'")
 ```
 
+**5. Iceberg via Trino (current-state)**
+
+```bash
+docker compose exec trino trino --execute \
+  "SELECT source_customer_id, email, last_name, op FROM iceberg.crm.customer WHERE email='grace@example.com'"
+```
+
 **Update / delete**
 
 ```bash
@@ -132,7 +159,7 @@ docker compose exec postgres psql -U crm -d crm -c \
   "DELETE FROM crm.customers WHERE email='grace@example.com';"
 ```
 
-After delete, the Redis key should be gone.
+After delete, the Redis key and the Iceberg row should be gone.
 
 ## Services
 
@@ -143,8 +170,12 @@ After delete, the Redis key should be gone.
 | connect | 8083 | Debezium Postgres source |
 | schema-registry | 8081 | Confluent Schema Registry (Avro) |
 | schema-init | — | One-shot: register `CustomerChanged.avsc` then exit |
-| redis | 6379 | Canonical customer cache (JSON) |
-| beam-transform | — | Python Beam DirectRunner: landing → CE+Avro + Redis |
+| redis | 6379 | Serving customer cache (JSON) |
+| beam-transform | — | Python Beam: landing → CE+Avro + Redis |
+| minio | 9000 / 9001 | S3-compatible object store (Silo) for Iceberg files |
+| lakekeeper | 8181 | Iceberg REST catalog |
+| spark-iceberg-sink | — | Canonical → MERGE `lake.crm.customer` |
+| trino | 8080 | SQL over Iceberg |
 
 ## Tear down
 

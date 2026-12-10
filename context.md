@@ -1,6 +1,6 @@
 # PoC v1 — context
 
-Local proof of Customer CDC with a canonical hop: Postgres → Kafka Connect (Debezium) → Beam transform → CloudEvents + Avro on Kafka → Redis (serving-style sink for now).
+Local proof of Customer CDC with a canonical hop: Postgres → Kafka Connect (Debezium) → Beam transform → CloudEvents + Avro on Kafka → **Redis** (serving) and **Iceberg** (analytics current-state).
 
 ## Decisions
 
@@ -10,8 +10,12 @@ Local proof of Customer CDC with a canonical hop: Postgres → Kafka Connect (De
 | CDC | **Kafka Connect + Debezium Postgres** source connector (JsonConverter) |
 | Canonical | **CloudEvents 1.0** (binary mode headers) + **Avro** payload |
 | Schema registry | **Confluent Schema Registry** (compatibility **BACKWARD**) |
-| Scope | Customer CDC → canonical `CustomerChanged` → Redis |
-| Sink | **Redis** for now (JSON projection). Warehouse sink deferred |
+| Scope | Customer CDC → canonical `CustomerChanged` → Redis + Iceberg |
+| Serving sink | **Redis** JSON projection (inside Beam for PoC shortcut) |
+| Analytics sink | **Iceberg** v2 current-state `lake.crm.customer` via Spark `MERGE` (decoupled) |
+| Object store | **Silo** MinIO-compatible S3 API (GCS stand-in; Compose service name `minio`) |
+| Catalog | **Lakekeeper** Iceberg REST |
+| Query | **Trino** over Iceberg |
 | Transform | Python Apache Beam **DirectRunner**: landing → canonical + Redis |
 | Platform | Local only in v1 (no managed cloud services) |
 
@@ -26,11 +30,21 @@ flowchart LR
   SR["Schema Registry"]
   KCan["Kafka canonical.customer.changed"]
   REDIS["Redis customer:id"]
+  Spark["Spark MERGE sink"]
+  Lake["Lakekeeper REST"]
+  Obj["S3 object store"]
+  Trino["Trino"]
 
   PG --> KC --> KRaw --> BEAM
   BEAM --> SR
   BEAM --> KCan
   BEAM --> REDIS
+  KCan --> Spark
+  Spark --> Lake
+  Spark --> Obj
+  Lake --> Obj
+  Trino --> Lake
+  Trino --> Obj
 ```
 
 | Piece | Choice | Role |
@@ -41,8 +55,11 @@ flowchart LR
 | Registry | Confluent Schema Registry | Avro schemas; subject `canonical.customer.changed-value` |
 | Schema publish | Compose `schema-init` / `scripts/register-schema.py` | CI-style registration (not Beam) |
 | Schema | [`schemas/CustomerChanged.avsc`](schemas/CustomerChanged.avsc) | Avro business payload (`op` + `customer`) |
-| Transform | Python Beam DirectRunner (`beam-transform/`) | CE headers + Avro + Redis (Dataflow stand-in) |
-| Sink | Redis via Beam (PoC shortcut) | `customer:{source_customer_id}` → JSON (not Avro) |
+| Transform | Python Beam DirectRunner (`beam-transform/`) | CE headers + Avro + Redis |
+| Serving sink | Redis via Beam | `customer:{source_customer_id}` → JSON |
+| Analytics sink | Spark MERGE (`iceberg/spark-sink/`) | Upserted `lake.crm.customer` |
+| Catalog / store | Lakekeeper + Silo (`minio` service) | Iceberg REST + Parquet files |
+| Query | Trino | Verify current-state SQL |
 | Zones | Topic naming | `landing.*` then `canonical.*` |
 
 ## Where canonical mapping happens
@@ -52,8 +69,9 @@ flowchart LR
 1. Debezium/Connect writes source-shaped CDC JSON to `landing.crm.customers`.
 2. `schema-init` (or `register-schema.sh`) publishes `CustomerChanged.avsc` to Schema Registry.
 3. Beam builds CloudEvents context + Avro payload using the **already registered** schema, publishes `canonical.customer.changed` (CE headers + Confluent Avro wire format).
-4. Same process projects a JSON document to Redis (PoC shortcut; a future sink should consume the canonical topic instead).
-5. Connect SMTs are limited to light plumbing if needed — not the shared canonical model.
+4. Beam also projects a JSON document to Redis (serving shortcut).
+5. **`spark-iceberg-sink`** consumes the same canonical topic and `MERGE`s into Iceberg (analytics). Warehouse writes are **not** in Beam.
+6. Connect SMTs are limited to light plumbing if needed — not the shared canonical model.
 
 ## Canonical record shape
 
@@ -61,20 +79,14 @@ flowchart LR
 - **Kafka value:** Avro `CustomerChanged` (`op`, `customer`) with Confluent framing (`magic byte + schema id + bytes`).
 - **`op`:** Debezium-style `c` / `u` / `d` / `r` carried in the Avro payload for sink/ELT branching.
 
-## Non-goals (v1)
-
-- Analytical warehouse / lakehouse landing
-- Managed cloud data platform services
-- Extra domain event flows beyond Customer CDC
-- Decoupled Redis/warehouse consumers of the canonical topic (Beam still projects to Redis)
-
-## Topic & Redis conventions
+## Topic, Redis & Iceberg conventions
 
 | Channel | Content |
 |---|---|
 | `landing.crm.customers` | Raw Debezium CDC (JSON) |
 | `canonical.customer.changed` | CloudEvents headers + Avro value |
 | Redis `customer:{id}` | Latest JSON projection (deleted on `op=d`) |
+| Iceberg `lake.crm.customer` | Current-state Customer (upsert / delete on `op`) |
 
 ## Success criteria
 
@@ -82,9 +94,10 @@ flowchart LR
 2. Canonical topic carries Avro (not plain JSON); CE headers present on the record.
 3. Schema appears in Schema Registry under `canonical.customer.changed-value`.
 4. Redis key reflects the latest customer state (absent after delete).
+5. Iceberg `crm.customer` shows one row per customer; updates overwrite; deletes remove the row (visible via Trino).
 
 ## Future development
 
 - **Apicurio Registry** as an alternative to Confluent Schema Registry (prefer Confluent-compatible API to limit client changes).
-- Decouple sinks: consume `canonical.customer.changed` with Kafka Connect / a dedicated consumer (e.g. warehouse append / Redis projector); stop applying Redis inside Beam.
-- Run the Beam pipeline on **Dataflow** (same job shape; change runner / Kafka connectivity).
+- Decouple Redis as well: consume `canonical.customer.changed` with a dedicated projector; stop applying Redis inside Beam.
+- Run the Beam pipeline on **Dataflow**; run Spark MERGE on **Managed Spark** against GCS + Lakehouse REST catalog.

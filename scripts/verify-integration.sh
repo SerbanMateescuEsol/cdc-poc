@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# End-to-end check: Postgres → landing → canonical (CE+Avro) → Redis
+# End-to-end check: Postgres → landing → canonical (CE+Avro) → Redis + Iceberg
 #
 # Avoids kafka-console-consumer as the primary assertion (fragile under timeout /
-# wrong topic names). Proves the pipeline via Redis + Schema Registry + offset growth.
+# wrong topic names). Proves the pipeline via Redis, Trino/Iceberg, SR, offsets.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -14,8 +14,9 @@ CONNECTOR_NAME="${CONNECTOR_NAME:-crm-customers-source}"
 LANDING_TOPIC="${LANDING_TOPIC:-landing.crm.customers}"
 CANONICAL_TOPIC="${CANONICAL_TOPIC:-canonical.customer.changed}"
 EMAIL="${TEST_EMAIL:-verify-$(date +%s)@example.com}"
-POLL_ATTEMPTS="${POLL_ATTEMPTS:-40}"
-POLL_SLEEP="${POLL_SLEEP:-2}"
+POLL_ATTEMPTS="${POLL_ATTEMPTS:-60}"
+POLL_SLEEP="${POLL_SLEEP:-3}"
+ICEBERG_TABLE="${ICEBERG_TABLE:-iceberg.crm.customer}"
 
 compose() {
   docker compose "$@"
@@ -119,6 +120,48 @@ wait_redis_gone() {
   fail "Redis key ${key} still present after delete"
 }
 
+trino_sql() {
+  compose exec -T trino trino --execute "$1" 2>/dev/null || true
+}
+
+wait_iceberg_row() {
+  local id="$1"
+  local expect_substr="${2:-}"
+  step "Wait for Iceberg row source_customer_id=${id}"
+  for i in $(seq 1 "${POLL_ATTEMPTS}"); do
+    out="$(trino_sql "SELECT source_customer_id, email, last_name, op FROM ${ICEBERG_TABLE} WHERE source_customer_id='${id}'")"
+    if echo "${out}" | grep -q "${id}"; then
+      if [[ -n "${expect_substr}" ]] && ! echo "${out}" | grep -q "${expect_substr}"; then
+        echo "  … row present but missing '${expect_substr}' (attempt ${i}/${POLL_ATTEMPTS})"
+        sleep "${POLL_SLEEP}"
+        continue
+      fi
+      pass "Iceberg row present"
+      echo "${out}"
+      return
+    fi
+    echo "  … no Iceberg row yet (attempt ${i}/${POLL_ATTEMPTS})"
+    sleep "${POLL_SLEEP}"
+  done
+  fail "Iceberg row for ${id} not found"
+}
+
+wait_iceberg_gone() {
+  local id="$1"
+  step "Wait for Iceberg DELETE source_customer_id=${id}"
+  for i in $(seq 1 "${POLL_ATTEMPTS}"); do
+    out="$(trino_sql "SELECT count(*) FROM ${ICEBERG_TABLE} WHERE source_customer_id='${id}'")"
+    # Trino --execute prints "0" (possibly quoted)
+    if echo "${out}" | grep -Eq '^"?0"?$'; then
+      pass "Iceberg row deleted"
+      return
+    fi
+    echo "  … still present: ${out:-?} (attempt ${i}/${POLL_ATTEMPTS})"
+    sleep "${POLL_SLEEP}"
+  done
+  fail "Iceberg row for ${id} still present after delete"
+}
+
 step "Integration verify (email=${EMAIL})"
 echo "Note: canonical topic name is '${CANONICAL_TOPIC}'"
 echo "      (not 'canonical.customer' — that wrong name auto-creates an empty topic)"
@@ -143,6 +186,7 @@ pass "customer id=${id}"
 wait_offset_advanced "${LANDING_TOPIC}" "${landing_before}"
 wait_offset_advanced "${CANONICAL_TOPIC}" "${canonical_before}"
 wait_redis_key "${id}"
+wait_iceberg_row "${id}" "${EMAIL}"
 
 step "UPDATE last_name"
 compose exec -T postgres psql -U crm -d crm -v ON_ERROR_STOP=1 -c \
@@ -158,17 +202,18 @@ for i in $(seq 1 "${POLL_ATTEMPTS}"); do
   fi
   sleep "${POLL_SLEEP}"
 done
+wait_iceberg_row "${id}" "Hopper-Updated"
 
 step "DELETE customer"
 compose exec -T postgres psql -U crm -d crm -v ON_ERROR_STOP=1 -c \
   "DELETE FROM crm.customers WHERE email='${EMAIL}';"
 wait_redis_gone "${id}"
+wait_iceberg_gone "${id}"
 
 echo
 pass "integration verify succeeded"
 echo
-echo "Manual consume (inside Compose network), correct topic names:"
-echo "  docker compose exec kafka /kafka/bin/kafka-console-consumer.sh \\"
-echo "    --bootstrap-server kafka:9092 --topic ${LANDING_TOPIC} --from-beginning --timeout-ms 10000"
+echo "Manual checks:"
+echo "  docker compose exec trino trino --execute \"SELECT * FROM ${ICEBERG_TABLE}\""
 echo "  docker compose exec kafka /kafka/bin/kafka-console-consumer.sh \\"
 echo "    --bootstrap-server kafka:9092 --topic ${CANONICAL_TOPIC} --property print.headers=true --from-beginning --timeout-ms 10000"

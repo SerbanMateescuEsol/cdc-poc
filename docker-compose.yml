@@ -1,4 +1,5 @@
-# PoC v1: Postgres CDC → Kafka Connect (Debezium) → Beam (CE+Avro) → Redis
+# PoC v1: Postgres CDC → Kafka Connect (Debezium) → Beam (CE+Avro)
+#         → Redis (serving) + Iceberg current-state Customer (analytics)
 
 services:
   zookeeper:
@@ -142,4 +143,141 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
+
+  # --- Iceberg lakehouse (analytics current-state Customer) ---
+
+  # S3-compatible object store (MinIO-compatible Silo fork; GCS stand-in).
+  # Service hostname stays `minio` so Spark/Trino/Lakekeeper endpoints stay stable.
+  minio:
+    image: pgsty/silo:RELEASE.2026-09-03T13-18-01Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  minio-init:
+    image: pgsty/silo:RELEASE.2026-09-03T13-18-01Z
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        mc alias set local http://minio:9000 minioadmin minioadmin &&
+        mc mb --ignore-existing local/warehouse
+    restart: "no"
+
+  lakekeeper-db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  lakekeeper-migrate:
+    image: quay.io/lakekeeper/catalog:latest-main
+    environment:
+      LAKEKEEPER__PG_ENCRYPTION_KEY: This-is-NOT-Secure-poc-only
+      LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://postgres:postgres@lakekeeper-db:5432/postgres
+      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://postgres:postgres@lakekeeper-db:5432/postgres
+      RUST_LOG: info
+    command: ["migrate"]
+    depends_on:
+      lakekeeper-db:
+        condition: service_healthy
+    restart: "no"
+
+  lakekeeper:
+    image: quay.io/lakekeeper/catalog:latest-main
+    environment:
+      LAKEKEEPER__PG_ENCRYPTION_KEY: This-is-NOT-Secure-poc-only
+      LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://postgres:postgres@lakekeeper-db:5432/postgres
+      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://postgres:postgres@lakekeeper-db:5432/postgres
+      RUST_LOG: info
+    command: ["serve"]
+    ports:
+      - "8181:8181"
+    healthcheck:
+      test: ["CMD", "/home/nonroot/lakekeeper", "healthcheck"]
+      interval: 5s
+      timeout: 10s
+      retries: 12
+      start_period: 15s
+    depends_on:
+      lakekeeper-migrate:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+
+  lakekeeper-bootstrap:
+    image: curlimages/curl:8.11.1
+    volumes:
+      - ./iceberg/create-warehouse.json:/create-warehouse.json:ro
+      - ./iceberg/bootstrap-lakekeeper.sh:/bootstrap-lakekeeper.sh:ro
+    entrypoint: ["/bin/sh", "/bootstrap-lakekeeper.sh"]
+    environment:
+      LAKEKEEPER_URL: http://lakekeeper:8181
+    depends_on:
+      lakekeeper:
+        condition: service_healthy
+    restart: "no"
+
+  spark-iceberg-sink:
+    build:
+      context: ./iceberg/spark-sink
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      SCHEMA_REGISTRY_URL: http://schema-registry:8081
+      CANONICAL_TOPIC: canonical.customer.changed
+      GROUP_ID: poc-v1-iceberg-customer
+      LAKEKEEPER_URI: http://lakekeeper:8181/catalog
+      ICEBERG_WAREHOUSE: lake
+      ICEBERG_NAMESPACE: crm
+      ICEBERG_TABLE: customer
+      S3_ENDPOINT: http://minio:9000
+      S3_ACCESS_KEY: minioadmin
+      S3_SECRET_KEY: minioadmin
+      S3_REGION: us-east-1
+      SPARK_DRIVER_MEMORY: 1g
+    depends_on:
+      kafka:
+        condition: service_started
+      schema-init:
+        condition: service_completed_successfully
+      lakekeeper-bootstrap:
+        condition: service_completed_successfully
+      beam-transform:
+        condition: service_started
+
+  trino:
+    image: trinodb/trino:476
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./iceberg/trino/catalog:/etc/trino/catalog:ro
+    depends_on:
+      lakekeeper-bootstrap:
+        condition: service_completed_successfully
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/v1/status"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
 
